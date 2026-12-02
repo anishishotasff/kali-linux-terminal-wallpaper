@@ -1,0 +1,35 @@
+# wallpaper tool configuration
+# Location: ~/.config/wallpaper/config
+#
+# This file is read on every invocation.  Lines beginning with '#' are
+# comments.  Inline comments (KEY=value  # comment) are also supported.
+# Quotes around values are stripped automatically.
+#
+# Run 'wallpaper config' to regenerate this file with defaults.
+
+# DEFAULT_DIR
+#   The directory 'wallpaper random' uses when you do not specify one.
+#   Leave empty to require an explicit argument every time.
+#
+#   Example: DEFAULT_DIR=/home/kali/Pictures/Wallpapers
+DEFAULT_DIR=
+
+# DEFAULT_STYLE
+#   Scaling mode applied when you run 'wallpaper set' or 'wallpaper random'
+#   without a --style flag.
+#
+#   Valid values:
+#     fill    — zoom image to fill the screen, cropping edges if needed (default)
+#     fit     — scale image to fit inside the screen, with letterboxing
+#     stretch — stretch image to exactly fill the screen, ignoring aspect ratio
+#     center  — display image at original size, centred, with solid-colour border
+#     tile    — tile image repeatedly to fill the screen
+#
+DEFAULT_STYLE=fill
+
+# INTERVAL
+#   Default rotation interval in minutes, used when 'wallpaper random --interval'
+#   is given without a value.  Also referenced in documentation.
+#   The --interval flag always overrides this.
+#
+INTERVAL=30

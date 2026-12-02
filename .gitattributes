@@ -1,0 +1,10 @@
+# Force LF line endings for all shell scripts and text files
+# so they work correctly on Linux after cloning from Windows.
+* text=auto
+
+wallpaper            text eol=lf
+*.sh                 text eol=lf
+*.bats               text eol=lf
+*.bash               text eol=lf
+*.md                 text eol=lf
+config.example       text eol=lf

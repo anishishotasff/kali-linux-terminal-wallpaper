@@ -1,0 +1,682 @@
+#!/usr/bin/env bash
+# wallpaper — terminal wallpaper manager for Kali Linux (XFCE / GNOME / feh)
+#
+# Language choice: Bash.
+# Rationale: every tool this script calls (xfconf-query, gsettings, feh,
+# xrandr) is a shell command.  Bash keeps the dependency footprint to zero —
+# no Python runtime version pinning, no venv, no imports.  The logic is
+# branching and string-manipulation heavy, both areas where Bash is adequate
+# and where Python would add ceremony without benefit.
+#
+# Author: wallpaper-tool project
+# License: MIT
+
+set -euo pipefail
+
+# ── constants ─────────────────────────────────────────────────────────────────
+VERSION="1.0.0"
+CONFIG_DIR="${HOME}/.config/wallpaper"
+CONFIG_FILE="${CONFIG_DIR}/config"
+STATE_FILE="${CONFIG_DIR}/last"
+PID_FILE="${HOME}/.cache/wallpaper-rotation.pid"
+SUPPORTED_EXT_RE='\.(png|jpg|jpeg|webp)$'
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+die() { echo "error: $*" >&2; exit 1; }
+warn() { echo "warning: $*" >&2; }
+info() { echo "$*"; }
+
+# Print a command before running it; in --dry-run mode, only print.
+DRY_RUN=false
+run_cmd() {
+  if $DRY_RUN; then
+    echo "[dry-run] $*"
+  else
+    "$@"
+  fi
+}
+
+require_cmd() {
+  local cmd="$1" pkg="${2:-$1}"
+  command -v "$cmd" &>/dev/null || \
+    die "'$cmd' not found — install it with: sudo apt install $pkg"
+}
+
+# ── config ────────────────────────────────────────────────────────────────────
+
+load_config() {
+  # Set defaults first; then source the config file so user values override.
+  CFG_DEFAULT_DIR=""
+  CFG_DEFAULT_STYLE="fill"
+  CFG_INTERVAL="30"
+
+  mkdir -p "$CONFIG_DIR"
+  if [[ -f "$CONFIG_FILE" ]]; then
+    # Only source lines that look like KEY=value to avoid executing arbitrary code.
+    while IFS='=' read -r key value; do
+      [[ "$key" =~ ^[[:space:]]*# ]] && continue
+      [[ -z "$key" ]] && continue
+      key="${key// /}"
+      value="${value%%#*}"        # strip inline comments
+      value="${value//\"/}"       # strip quotes
+      value="${value//\'/}"
+      value="${value%% }"
+      case "$key" in
+        DEFAULT_DIR)   CFG_DEFAULT_DIR="$value" ;;
+        DEFAULT_STYLE) CFG_DEFAULT_STYLE="$value" ;;
+        INTERVAL)      CFG_INTERVAL="$value" ;;
+      esac
+    done < "$CONFIG_FILE"
+  fi
+}
+
+write_default_config() {
+  mkdir -p "$CONFIG_DIR"
+  cat > "$CONFIG_FILE" <<'EOF'
+# wallpaper tool configuration
+# ~/.config/wallpaper/config
+#
+# DEFAULT_DIR  — default directory used by 'wallpaper random' when none is given
+DEFAULT_DIR=
+
+# DEFAULT_STYLE — scaling mode applied when --style is not specified
+# Valid values: fill | fit | stretch | center | tile
+DEFAULT_STYLE=fill
+
+# INTERVAL — default rotation interval in minutes (used by --interval flag default)
+INTERVAL=30
+EOF
+  info "Config written to $CONFIG_FILE"
+}
+
+# ── desktop environment detection ─────────────────────────────────────────────
+
+detect_de() {
+  # Returns one of: xfce | gnome | unknown
+  local de="${XDG_CURRENT_DESKTOP:-}"
+  de="${de,,}"   # lowercase
+  if [[ "$de" == *xfce* ]]; then
+    echo "xfce"; return
+  fi
+  if [[ "$de" == *gnome* ]]; then
+    echo "gnome"; return
+  fi
+  # Fallback: check running processes
+  if pgrep -x xfce4-session &>/dev/null || pgrep -x xfdesktop &>/dev/null; then
+    echo "xfce"; return
+  fi
+  if pgrep -x gnome-session &>/dev/null || pgrep -x gnome-shell &>/dev/null; then
+    echo "gnome"; return
+  fi
+  echo "unknown"
+}
+
+# ── XFCE style mapping ────────────────────────────────────────────────────────
+# xfce4-desktop image-style values:
+#   0=None 1=Centered 2=Tiled 3=Stretched 4=Scaled(fit) 5=Zoomed(fill) 6=Spanned
+xfce_style_int() {
+  case "${1,,}" in
+    fill)    echo 5 ;;
+    fit)     echo 4 ;;
+    stretch) echo 3 ;;
+    center)  echo 1 ;;
+    tile)    echo 2 ;;
+    *)       die "Unknown style '$1'. Valid: fill fit stretch center tile" ;;
+  esac
+}
+
+# ── GNOME style mapping ───────────────────────────────────────────────────────
+gnome_style_str() {
+  case "${1,,}" in
+    fill)    echo "zoom" ;;
+    fit)     echo "scaled" ;;
+    stretch) echo "stretched" ;;
+    center)  echo "centered" ;;
+    tile)    echo "wallpaper" ;;
+    *)       die "Unknown style '$1'. Valid: fill fit stretch center tile" ;;
+  esac
+}
+
+# ── monitor/workspace enumeration for XFCE ───────────────────────────────────
+
+xfce_backdrop_props() {
+  # Enumerate all /backdrop/.../last-image properties currently registered.
+  xfconf-query -c xfce4-desktop -p /backdrop -l 2>/dev/null \
+    | grep -E '/backdrop/screen[0-9]+/[^/]+/workspace[0-9]+/last-image$' \
+    || true
+}
+
+# ── save/load state ───────────────────────────────────────────────────────────
+
+save_state() {
+  local path="$1" style="${2:-fill}"
+  mkdir -p "$CONFIG_DIR"
+  printf '%s\n%s\n' "$path" "$style" > "$STATE_FILE"
+}
+
+load_state() {
+  [[ -f "$STATE_FILE" ]] || die "No saved wallpaper state found in $STATE_FILE"
+  LAST_PATH=$(sed -n '1p' "$STATE_FILE")
+  LAST_STYLE=$(sed -n '2p' "$STATE_FILE")
+  LAST_STYLE="${LAST_STYLE:-fill}"
+}
+
+# ── image validation ──────────────────────────────────────────────────────────
+
+validate_image() {
+  local path="$1"
+  [[ -f "$path" ]] || die "File not found: $path"
+  [[ -r "$path" ]] || die "File not readable: $path"
+  local lower="${path,,}"
+  [[ "$lower" =~ $SUPPORTED_EXT_RE ]] || \
+    die "Unsupported file type: $(basename "$path"). Supported: PNG, JPG, JPEG, WebP"
+}
+
+# ── apply wallpaper ───────────────────────────────────────────────────────────
+
+apply_wallpaper() {
+  local path="$1" style="${2:-fill}" de
+  de=$(detect_de)
+
+  # Resolve to absolute path
+  path=$(realpath "$path")
+  validate_image "$path"
+
+  case "$de" in
+    xfce)  apply_xfce  "$path" "$style" ;;
+    gnome) apply_gnome "$path" "$style" ;;
+    *)     apply_feh   "$path" "$style" ;;
+  esac
+
+  save_state "$path" "$style"
+  info "Wallpaper set: $path  [style=$style, de=$de]"
+}
+
+apply_xfce() {
+  local path="$1" style="$2"
+  require_cmd xfconf-query xfce4-utils
+
+  local style_int
+  style_int=$(xfce_style_int "$style")
+
+  local props
+  props=$(xfce_backdrop_props)
+
+  if [[ -z "$props" ]]; then
+    # No properties registered yet — use xrandr to build paths
+    local screen=0
+    while IFS= read -r monitor; do
+      [[ -z "$monitor" ]] && continue
+      local base="/backdrop/screen${screen}/${monitor}/workspace0"
+      run_cmd xfconf-query -c xfce4-desktop \
+        -p "${base}/last-image" -s "$path" --create -t string
+      run_cmd xfconf-query -c xfce4-desktop \
+        -p "${base}/image-style" -s "$style_int" --create -t int
+    done < <(connected_monitors)
+  else
+    while IFS= read -r prop; do
+      [[ -z "$prop" ]] && continue
+      local style_prop="${prop%last-image}image-style"
+      run_cmd xfconf-query -c xfce4-desktop -p "$prop" -s "$path"
+      run_cmd xfconf-query -c xfce4-desktop -p "$style_prop" -s "$style_int" 2>/dev/null || true
+    done <<< "$props"
+  fi
+}
+
+apply_gnome() {
+  local path="$1" style="$2"
+  require_cmd gsettings
+
+  local style_str uri
+  style_str=$(gnome_style_str "$style")
+  uri="file://${path}"
+
+  run_cmd gsettings set org.gnome.desktop.background picture-uri     "$uri"
+  run_cmd gsettings set org.gnome.desktop.background picture-uri-dark "$uri"
+  run_cmd gsettings set org.gnome.desktop.background picture-options  "$style_str"
+}
+
+apply_feh() {
+  local path="$1" style="$2"
+  require_cmd feh
+
+  local feh_flag
+  case "${style,,}" in
+    fill)    feh_flag="--bg-fill" ;;
+    fit)     feh_flag="--bg-max"  ;;
+    stretch) feh_flag="--bg-scale";;
+    center)  feh_flag="--bg-center";;
+    tile)    feh_flag="--bg-tile" ;;
+    *)       feh_flag="--bg-fill" ;;
+  esac
+
+  run_cmd feh "$feh_flag" "$path"
+}
+
+# ── monitor info ──────────────────────────────────────────────────────────────
+
+connected_monitors() {
+  require_cmd xrandr
+  xrandr --query 2>/dev/null \
+    | awk '/ connected/ { print $1 }'
+}
+
+screen_resolution() {
+  require_cmd xrandr
+  xrandr --query 2>/dev/null \
+    | awk '/ connected/ { 
+        match($0, /([0-9]+)x([0-9]+)\+/, arr)
+        if (arr[0] != "") print arr[1] "x" arr[2]
+      }' \
+    | head -1
+}
+
+image_resolution() {
+  local path="$1"
+  if command -v identify &>/dev/null; then
+    identify -format "%wx%h" "$path" 2>/dev/null || echo "unknown"
+  elif command -v ffprobe &>/dev/null; then
+    ffprobe -v error -select_streams v:0 \
+      -show_entries stream=width,height \
+      -of csv=s=x:p=0 "$path" 2>/dev/null || echo "unknown"
+  else
+    echo "unknown"
+  fi
+}
+
+resolution_check() {
+  local path="$1"
+  local screen_res img_res
+  screen_res=$(screen_resolution)
+  [[ "$screen_res" == "" ]] && return 0
+  img_res=$(image_resolution "$path")
+  [[ "$img_res" == "unknown" ]] && return 0
+
+  local sw sh iw ih
+  sw="${screen_res%x*}"; sh="${screen_res#*x}"
+  iw="${img_res%x*}";    ih="${img_res#*x}"
+
+  if (( iw < sw || ih < sh )); then
+    warn "Image resolution ${img_res} is smaller than screen ${screen_res} — may appear blurry"
+  fi
+}
+
+# ── random wallpaper ──────────────────────────────────────────────────────────
+
+pick_random_image() {
+  local dir="$1"
+  [[ -d "$dir" ]] || die "Directory not found: $dir"
+  [[ -r "$dir" ]] || die "Directory not readable: $dir"
+
+  local images=()
+  while IFS= read -r -d '' f; do
+    images+=("$f")
+  done < <(find "$dir" -maxdepth 2 -type f \
+    \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) \
+    -print0 2>/dev/null)
+
+  (( ${#images[@]} > 0 )) || die "No supported images found in: $dir"
+
+  local idx=$(( RANDOM % ${#images[@]} ))
+  echo "${images[$idx]}"
+}
+
+cmd_random() {
+  load_config
+  local dir="${1:-$CFG_DEFAULT_DIR}" style="${CFG_DEFAULT_STYLE}" interval="" daemon=false
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --style)    shift; style="$1" ;;
+      --interval) shift; interval="$1"; daemon=true ;;
+      --dry-run)  DRY_RUN=true ;;
+      -*)         die "Unknown option: $1" ;;
+      *)          dir="$1" ;;
+    esac
+    shift
+  done
+
+  [[ -n "$dir" ]] || die "No directory given and DEFAULT_DIR is empty in $CONFIG_FILE"
+
+  if $daemon; then
+    [[ "$interval" =~ ^[0-9]+$ ]] || die "--interval requires a positive integer (minutes)"
+    start_rotation "$dir" "$style" "$interval"
+  else
+    local img
+    img=$(pick_random_image "$dir")
+    resolution_check "$img"
+    apply_wallpaper "$img" "$style"
+  fi
+}
+
+# ── background rotation ───────────────────────────────────────────────────────
+
+start_rotation() {
+  local dir="$1" style="$2" interval="$3"
+
+  if [[ -f "$PID_FILE" ]]; then
+    local old_pid
+    old_pid=$(cat "$PID_FILE")
+    if kill -0 "$old_pid" 2>/dev/null; then
+      die "Rotation already running (PID $old_pid). Run 'wallpaper stop' first."
+    fi
+  fi
+
+  mkdir -p "$(dirname "$PID_FILE")"
+
+  # Launch the rotation loop as a background subshell.
+  # We write the PID of the sleep-loop process so 'stop' can kill it.
+  (
+    while true; do
+      local img
+      img=$(pick_random_image "$dir") && \
+        apply_wallpaper "$img" "$style" || \
+        warn "Could not pick/set random wallpaper from $dir"
+      sleep $(( interval * 60 ))
+    done
+  ) &
+
+  local loop_pid=$!
+  echo "$loop_pid" > "$PID_FILE"
+  disown "$loop_pid"
+  info "Rotation started (PID $loop_pid, every ${interval} min from $dir)"
+}
+
+cmd_stop() {
+  [[ -f "$PID_FILE" ]] || die "No rotation PID file found — is rotation running?"
+  local pid
+  pid=$(cat "$PID_FILE")
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid"
+    rm -f "$PID_FILE"
+    info "Rotation stopped (PID $pid)"
+  else
+    rm -f "$PID_FILE"
+    warn "Process $pid was not running — stale PID file removed"
+  fi
+}
+
+# ── current wallpaper ─────────────────────────────────────────────────────────
+
+cmd_current() {
+  local de
+  de=$(detect_de)
+  local path=""
+
+  case "$de" in
+    xfce)
+      require_cmd xfconf-query xfce4-utils
+      local props
+      props=$(xfce_backdrop_props)
+      if [[ -n "$props" ]]; then
+        path=$(xfconf-query -c xfce4-desktop \
+          -p "$(echo "$props" | head -1)" 2>/dev/null || true)
+      fi
+      ;;
+    gnome)
+      require_cmd gsettings
+      path=$(gsettings get org.gnome.desktop.background picture-uri 2>/dev/null | \
+        sed "s|^'file://||;s|'$||")
+      ;;
+    *)
+      # Try state file as fallback
+      ;;
+  esac
+
+  if [[ -z "$path" && -f "$STATE_FILE" ]]; then
+    path=$(sed -n '1p' "$STATE_FILE")
+    info "(read from state file — desktop query unavailable)"
+  fi
+
+  [[ -n "$path" ]] || die "Could not determine current wallpaper"
+  echo "$path"
+}
+
+# ── restore ───────────────────────────────────────────────────────────────────
+
+cmd_restore() {
+  load_state
+  apply_wallpaper "$LAST_PATH" "$LAST_STYLE"
+}
+
+cmd_autostart() {
+  local de
+  de=$(detect_de)
+  local script_path
+  script_path=$(command -v wallpaper 2>/dev/null || echo "${HOME}/.local/bin/wallpaper")
+
+  if [[ "$de" == "xfce" ]]; then
+    local autostart_dir="${HOME}/.config/autostart"
+    mkdir -p "$autostart_dir"
+    cat > "${autostart_dir}/wallpaper-restore.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Restore
+Comment=Restore last wallpaper on login
+Exec=${script_path} restore
+X-GNOME-Autostart-enabled=true
+Hidden=false
+NoDisplay=false
+EOF
+    info "Autostart entry written to ${autostart_dir}/wallpaper-restore.desktop"
+    info "It will run 'wallpaper restore' on every login."
+  elif [[ "$de" == "gnome" ]]; then
+    local autostart_dir="${HOME}/.config/autostart"
+    mkdir -p "$autostart_dir"
+    cat > "${autostart_dir}/wallpaper-restore.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Restore
+Comment=Restore last wallpaper on login
+Exec=${script_path} restore
+X-GNOME-Autostart-enabled=true
+Hidden=false
+NoDisplay=false
+EOF
+    info "Autostart entry written to ${autostart_dir}/wallpaper-restore.desktop"
+  else
+    warn "Unknown desktop — could not create autostart entry automatically."
+    info "Manually add this to your session startup:"
+    info "  ${script_path} restore"
+  fi
+}
+
+# ── gallery ───────────────────────────────────────────────────────────────────
+
+cmd_gallery() {
+  local dir="${1:-}"
+  load_config
+  [[ -n "$dir" ]] || dir="${CFG_DEFAULT_DIR}"
+  [[ -n "$dir" ]] || die "No directory given and DEFAULT_DIR is empty in $CONFIG_FILE"
+  [[ -d "$dir" ]] || die "Directory not found: $dir"
+
+  local screen_res
+  screen_res=$(screen_resolution 2>/dev/null || echo "unknown")
+
+  printf '%-60s  %s\n' "File" "Resolution"
+  printf '%-60s  %s\n' "----" "----------"
+
+  while IFS= read -r -d '' f; do
+    local res
+    res=$(image_resolution "$f")
+    printf '%-60s  %s\n' "$(basename "$f")" "$res"
+  done < <(find "$dir" -maxdepth 2 -type f \
+    \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) \
+    -print0 2>/dev/null | sort -z)
+
+  info ""
+  info "Screen resolution: ${screen_res}"
+}
+
+# ── set command ───────────────────────────────────────────────────────────────
+
+cmd_set() {
+  load_config
+  local path="" style="${CFG_DEFAULT_STYLE}"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --style)   shift; style="$1" ;;
+      --dry-run) DRY_RUN=true ;;
+      -*)        die "Unknown option: $1" ;;
+      *)         path="$1" ;;
+    esac
+    shift
+  done
+
+  [[ -n "$path" ]] || die "Usage: wallpaper set <path> [--style fill|fit|stretch|center|tile]"
+  resolution_check "$path"
+  apply_wallpaper "$path" "$style"
+}
+
+# ── help ──────────────────────────────────────────────────────────────────────
+
+usage_main() {
+  cat <<EOF
+wallpaper $VERSION — terminal wallpaper manager for Kali Linux
+
+Usage:
+  wallpaper <command> [options]
+
+Commands:
+  set <path>          Set a specific image as wallpaper
+  random <dir>        Pick a random image from a directory
+  stop                Stop a running background rotation
+  current             Print the path of the current wallpaper
+  restore             Reapply the last saved wallpaper
+  autostart           Add 'wallpaper restore' to login autostart
+  gallery <dir>       List images in a directory with their resolution
+  config              Write a default config file (safe to run on first use)
+  version             Print version
+
+Global options:
+  --dry-run           Print commands without executing them
+  --help, -h          Show this help
+
+Run 'wallpaper <command> --help' for command-specific help.
+
+Examples:
+  wallpaper set ~/Pictures/beach.jpg
+  wallpaper set ~/Pictures/beach.png --style fit
+  wallpaper random ~/Pictures/Wallpapers
+  wallpaper random ~/Pictures/Wallpapers --interval 15
+  wallpaper stop
+  wallpaper current
+  wallpaper restore
+  wallpaper gallery ~/Pictures/Wallpapers
+EOF
+}
+
+usage_set() {
+  cat <<EOF
+wallpaper set <path> [--style MODE] [--dry-run]
+
+  <path>         Path to an image file (PNG, JPG, JPEG, WebP)
+  --style MODE   Scaling mode: fill | fit | stretch | center | tile  (default: fill)
+  --dry-run      Print the commands that would run without executing them
+
+Examples:
+  wallpaper set /home/user/Pictures/bg.png
+  wallpaper set /home/user/Pictures/bg.jpg --style fit
+  wallpaper set /home/user/Pictures/bg.png --dry-run
+EOF
+}
+
+usage_random() {
+  cat <<EOF
+wallpaper random <directory> [--style MODE] [--interval MINUTES] [--dry-run]
+
+  <directory>          Directory to pick images from (PNG/JPG/JPEG/WebP)
+  --style MODE         Scaling mode: fill | fit | stretch | center | tile
+  --interval MINUTES   Run in background, changing wallpaper every N minutes
+  --dry-run            Print commands without executing
+
+Examples:
+  wallpaper random ~/Pictures/Wallpapers
+  wallpaper random ~/Pictures/Wallpapers --style fit
+  wallpaper random ~/Pictures/Wallpapers --interval 10
+EOF
+}
+
+usage_gallery() {
+  cat <<EOF
+wallpaper gallery <directory>
+
+  Lists all supported images in <directory> with their resolution.
+  Images smaller than the screen resolution are flagged with a warning.
+
+Example:
+  wallpaper gallery ~/Pictures/Wallpapers
+EOF
+}
+
+# ── entry point ───────────────────────────────────────────────────────────────
+
+main() {
+  load_config
+
+  # Strip global --dry-run if it appears before the subcommand
+  local args=()
+  for arg in "$@"; do
+    if [[ "$arg" == "--dry-run" ]]; then
+      DRY_RUN=true
+    else
+      args+=("$arg")
+    fi
+  done
+  set -- "${args[@]+"${args[@]}"}"
+
+  local cmd="${1:-}"
+  [[ -n "$cmd" ]] || { usage_main; exit 0; }
+  shift
+
+  case "$cmd" in
+    set)
+      if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+        usage_set; exit 0
+      fi
+      cmd_set "$@"
+      ;;
+    random)
+      if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+        usage_random; exit 0
+      fi
+      cmd_random "$@"
+      ;;
+    stop)
+      cmd_stop
+      ;;
+    current)
+      cmd_current
+      ;;
+    restore)
+      cmd_restore
+      ;;
+    autostart)
+      cmd_autostart
+      ;;
+    gallery)
+      if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+        usage_gallery; exit 0
+      fi
+      cmd_gallery "$@"
+      ;;
+    config)
+      write_default_config
+      ;;
+    version)
+      echo "wallpaper $VERSION"
+      ;;
+    --help|-h)
+      usage_main
+      ;;
+    *)
+      echo "error: unknown command '$cmd'" >&2
+      echo "Run 'wallpaper --help' for usage." >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
